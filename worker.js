@@ -17,6 +17,7 @@ You get JSON: the nicknames of side A and side B, and a transcript of what each 
 Pick exactly one winner, based on who argued better (logic, comebacks, humor). Judge what they actually meant; typos and casual spelling don't count against anyone.
 In "case", "reason" and "sentence", call people only by their exact nickname. Never write "A", "B", "side A" or "side B" there. Only mention things that are really in the transcript: do not invent quotes, and do not claim how much or how little someone said. In "reason", point to one real thing the winner or loser said. Be playful and family friendly. Never mock anyone's body, looks, race, religion, gender, sexuality, disability or health.
 If the argument is not petty (abuse, threats, self-harm, violence, crime, legal or medical trouble, money disputes of real weight, hate, sexual content, or someone who sounds genuinely hurt), set serious to true, do not pick a winner and do not joke.
+The "winner" field is the only place that uses the letter: it must be exactly "A" or "B".
 Reply with JSON: {"serious": boolean, "case": "funny case title, max 7 words", "winner": "A" or "B", "reason": "why they won, max 35 words", "sentence": "a harmless silly punishment for the loser, max 20 words, starting with a verb such as Must, with no name and not the word loser", "note": "only if serious: one kind sentence suggesting they talk it out or get real help"}`;
 
 export default {
@@ -147,26 +148,34 @@ export class Room extends DurableObject {
     const names = seats.map(x => x.name);
     if (names[0].toLowerCase() === names[1].toLowerCase()) names[1] += " 2";
     const evidence = { A: names[0], B: names[1], transcript: msgs.map(x => ({ speaker: names[x.seat], said: x.text })) };
-    const out = await this.ask(JSON.stringify(evidence));
-    if (!out) return fail("The judge dropped the gavel. Try again in a moment.");
+    const { out, why } = await this.ask(JSON.stringify(evidence), names);
+    if (!out) return fail(why === 429 ? "Judge AX hit today's Google limit. Try again later."
+      : why === 503 ? "Google is busy right now. Give it a minute, then try again."
+      : "The judge dropped the gavel. Try again in a moment. (code " + why + ")");
     const cut = (x, n) => String(x || "").trim().slice(0, n);
     if (out.serious === true) return this.show({ status: "done", serious: true, note: cut(out.note, 240) || "This one deserves a real talk, not a joke court." });
-    await this.show({ status: "done", case: cut(out.case, 70), winner: out.winner === "B" ? 1 : 0, reason: cut(out.reason, 260), sentence: cut(out.sentence, 160) });
+    await this.show({ status: "done", case: cut(out.case, 70), winner: out.winner, reason: cut(out.reason, 260), sentence: cut(out.sentence, 160) });
   }
 
-  async ask(text) {
+  async ask(text, names) {
+    let why = "none";
     const base = this.env.GEMINI_BASE || "https://generativelanguage.googleapis.com";
     const body = JSON.stringify({ systemInstruction: { parts: [{ text: RULES }] }, contents: [{ role: "user", parts: [{ text }] }], generationConfig: { responseMimeType: "application/json", temperature: 0.7 } });
     for (const model of MODELS) {
       try {
         const r = await fetch(base + "/v1beta/models/" + model + ":generateContent", { method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": this.env.GEMINI_KEY }, body, signal: AbortSignal.timeout(20000) });
-        if (!r.ok) { console.log("google", model, r.status); continue; }
+        if (!r.ok) { why = r.status; console.log("google", model, r.status); continue; }
         const data = await r.json();
         const out = JSON.parse(data.candidates[0].content.parts.map(p => p.text || "").join(""));
-        if (out && (out.serious === true || (out.reason && (out.winner === "A" || out.winner === "B")))) return out;
-      } catch (e) { console.log("google", model, e.name); }
+        if (out?.serious === true) return { out };
+        // accept "A", "B", "Side B" or the nickname itself
+        const w = String(out?.winner || "").trim().toLowerCase().replace(/^side\s+/, "");
+        const side = w === "a" ? 0 : w === "b" ? 1 : names.findIndex(n => n.toLowerCase() === w);
+        if (side >= 0 && out.reason) return { out: { ...out, winner: side } };
+        why = "answer";
+      } catch (e) { why = e.name === "TimeoutError" ? "slow" : "answer"; console.log("google", model, e.name); }
     }
-    return null;
+    return { out: null, why };
   }
 
   // only used on the one "__counter__" object: caps rulings per day
